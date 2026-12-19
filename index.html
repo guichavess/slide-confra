@@ -9,14 +9,18 @@
 <script>
 /* =====================================================================
    CONFIG: é só editar este bloco.
-   - pessoas: na MESMA ordem das fotos (1 a 10)
-   - datas no horário de Brasília, formato AAAA-MM-DDTHH:MM
+   - pessoas: nomes provisórios. Os nomes de verdade são definidos no painel
+     admin (?admin), olhando as fotos.
+   - datas no horário de Brasília, formato AAAA-MM-DDTHH:MM. Deixe "" para não
+     mostrar data: aí a votação só fecha quando o admin encerrar.
+   - segundosPorPergunta: tempo para responder cada categoria. 0 = sem limite.
    - firebaseConfig: cole o objeto do console do Firebase. Vazio = modo demo
    ===================================================================== */
 window.ROLE = {
-  grupo: "Nosso Rolê",
-  festa: "2026-12-23T20:00",
-  fecha: "2026-12-23T18:00",
+  grupo: "Amadas amigas",
+  festa: "",
+  fecha: "",
+  segundosPorPergunta: 30,
   codigoPalco: "PAVE2026",
   firebaseConfig: null,
   pessoas: [
@@ -286,6 +290,8 @@ img{display:block}
 .adm li b{flex:1}
 .adm li button{border:0;border-radius:99px;background:#fff;color:#151515;font-weight:700;font-size:14px;padding:8px 14px;min-height:40px}
 .adm li.no{opacity:.5}
+.adm #anm img,.adm #anm .ini{width:72px;height:72px}
+.adm #anm input{flex:1;min-width:0}
 .adm textarea{width:100%;height:220px;font:12px/1.4 ui-monospace,Menlo,monospace;background:rgba(0,0,0,.45);color:#e9e9e9;border:2px solid rgba(255,255,255,.2);border-radius:14px;padding:12px}
 .adm a{color:var(--acc);font-weight:700}
 .pill{display:inline-block;font-weight:700;font-size:14px;padding:6px 12px;border-radius:99px;background:rgba(255,255,255,.12)}
@@ -320,8 +326,10 @@ const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const pad = n => String(n).padStart(2, '0');
 const toDate = s => new Date(/Z$|[+-]\d\d:?\d\d$/.test(s) ? s : s + (s.length <= 16 ? ':00' : '') + '-03:00');
-const FECHA = toDate(CFG.fecha || '2026-12-31T23:59');
-const FESTA = toDate(CFG.festa || '2026-12-31T23:59');
+const FECHA = toDate(CFG.fecha || '2099-12-31T23:59');
+const FESTA = CFG.festa ? toDate(CFG.festa) : null;
+const TEMPO = Math.max(0, +CFG.segundosPorPergunta || 0);
+const restoTxt = () => CFG.fecha ? restante(FECHA - Date.now()) : 'até o admin encerrar';
 const fmt = (d, o) => d.toLocaleString('pt-BR', Object.assign({ timeZone: 'America/Sao_Paulo' }, o));
 const quando = d => fmt(d, { weekday: 'long', day: 'numeric', month: 'long' }) + ', ' + fmt(d, { hour: '2-digit', minute: '2-digit' }).replace(':', 'h');
 const first = n => { n = String(n).trim(); return n.length <= 11 ? n : n.split(/\s+/)[0]; };
@@ -329,6 +337,7 @@ const ini = n => String(n).trim().split(/\s+/).map(w => w[0] || '').join('').sli
 const PESSOAS = (CFG.pessoas || []).map((nome, i) => ({ id: 'p' + pad(i + 1), i, nome: String(nome), foto: FOT[i] || '' }));
 const N = PESSOAS.length;
 const P = Object.fromEntries(PESSOAS.map(p => [p.id, p]));
+const aplicarNomes = m => PESSOAS.forEach(p => { const v = m && m[p.id]; if (typeof v === 'string' && v.trim()) p.nome = v.trim(); });
 const av = p => p.foto ? `<img src="${p.foto}" alt="${esc(p.nome)}" draggable="false">` : `<span class="ini">${esc(ini(p.nome))}</span>`;
 
 const PAL = {
@@ -589,6 +598,8 @@ function demoDB() {
     demo: true,
     onVoters(f) { subs.push(f); f(new Set(st.voters)); return off(subs, f); },
     onEstado(f) { esubs.push(f); f({ fechada: st.fechada }); return off(esubs, f); },
+    async nomes() { try { return JSON.parse(localStorage.getItem(K + '_nomes')) || {}; } catch (e) { return {}; } },
+    async salvarNomes(pin, m) { try { localStorage.setItem(K + '_nomes', JSON.stringify(m)); } catch (e) { } },
     async votar(pid, picks) {
       await sleep(600);
       if (st.voters.includes(pid)) throw Object.assign(new Error('ja'), { code: 'ja' });
@@ -615,6 +626,8 @@ async function fireDB(cfg) {
     demo: false,
     onVoters(f, err) { return F.onSnapshot(F.collection(db, 'rw_votantes'), s => f(new Set(s.docs.map(x => x.id))), err); },
     onEstado(f, err) { return F.onSnapshot(d('rw_meta', 'estado'), s => f(s.exists() ? s.data() : { fechada: false, vazio: true }), err); },
+    async nomes() { const s = await F.getDoc(d('rw_meta', 'nomes')); return s.exists() ? s.data() : {}; },
+    async salvarNomes(pin, m) { const b = F.writeBatch(db); adm(b, pin); b.set(d('rw_meta', 'nomes'), m); await b.commit(); },
     async votar(pid, picks) {
       const b = F.writeBatch(db);
       b.set(d('rw_votantes', pid), { v: true });
@@ -642,7 +655,7 @@ function regras(pin) {
   const um = PESSOAS.map(p => `(k.hasAny(['${p.id}']) && a.${p.id} == b.${p.id} + 1)`).join('\n        || ');
   const cats = CATS.map(c => `um(d.${c.id}, o.${c.id})`).join('\n        && ');
   return `rules_version = '2';
-// Rolê Wrapped 2026: gerado pelo painel admin. Fecha em ${CFG.fecha} (Brasília).
+// Rolê Wrapped 2026: gerado pelo painel admin. Fecha em ${CFG.fecha || 'quando o admin encerrar'} (Brasília).
 service cloud.firestore {
   match /databases/{db}/documents {
     function est() { return get(/databases/$(db)/documents/rw_meta/estado).data; }
@@ -668,6 +681,12 @@ service cloud.firestore {
     match /rw_meta/estado {
       allow read: if true;
       allow write: if admin();
+    }
+    match /rw_meta/nomes {
+      allow read: if true;
+      allow write: if admin()
+        && request.resource.data.keys().hasOnly([${ps}])${PESSOAS.map(p => `
+        && (!('${p.id}' in request.resource.data) || (request.resource.data.${p.id} is string && request.resource.data.${p.id}.size() <= 40))`).join('')};
     }
     match /rw_votantes/{p} {
       allow read: if true;
@@ -723,7 +742,9 @@ function go(m) {
 /* ================= VOTAÇÃO ================= */
 function Voto() {
   AU.stop();
-  const V = { pid: null, picks: {}, i: 0, voters: new Set(), est: { fechada: false }, busy: false, view: 'intro' };
+  const V = { pid: null, picks: {}, i: 0, voters: new Set(), est: { fechada: false }, busy: false, view: 'intro', tm: 0 };
+  const pararTempo = () => { clearInterval(V.tm); V.tm = 0; };
+  clean.push(pararTempo);
   root.innerHTML = '<div class="vw" id="vw"></div>';
   const vw = $('#vw');
   const fechada = () => V.est.fechada || Date.now() > FECHA.getTime();
@@ -731,7 +752,7 @@ function Voto() {
   const updCnt = () => {
     $$('[data-cnt]').forEach(e => e.textContent = cntTxt());
     $$('[data-met]').forEach(e => e.style.width = (100 * V.voters.size / Math.max(1, N)) + '%');
-    $$('[data-rest]').forEach(e => e.textContent = fechada() ? 'encerrada' : restante(FECHA - Date.now()));
+    $$('[data-rest]').forEach(e => e.textContent = fechada() ? 'encerrada' : restoTxt());
     if (V.view === 'who') $$('.pc[data-p]', vw).forEach(b => { const lk = V.voters.has(b.dataset.p); b.classList.toggle('lk', lk); b.setAttribute('aria-disabled', lk); const em = b.querySelector('em'); if (lk && !em) b.insertAdjacentHTML('beforeend', '<em>já votou</em>'); if (!lk && em) em.remove(); });
   };
   clean.push(DB.onVoters(s => { V.voters = s; updCnt(); }, e => toast('Sem conexão com o banco de votos.')));
@@ -758,11 +779,11 @@ function Voto() {
     V.view = 'cover';
     const enc = fechada(), wait = !DB.demo && V.est.vazio;
     const el = scr(bars(3, 2, false) + `<div class="cov">
-      <div><h1 class="h T">Rolê<br>Wrapped<span class="yr">2026</span></h1><p class="grp">${esc(CFG.grupo)} · festa ${esc(quando(FESTA))}</p></div>
+      <div><h1 class="h T">Rolê<br>Wrapped<span class="yr">2026</span></h1><p class="grp">${esc(CFG.grupo)}${FESTA ? ` · festa ${esc(quando(FESTA))}` : ''}</p></div>
       <div class="inf glass">
         <div class="row"><b data-cnt></b></div>
         <div class="meter"><i data-met></i></div>
-        <div class="row"><span>${enc ? 'Votação' : 'Votação fecha em'}</span><b data-rest></b></div>
+        <div class="row"><span>${enc || !CFG.fecha ? 'Votação' : 'Votação fecha em'}</span><b data-rest></b></div>
         ${enc ? '<p class="sub" style="margin:0">O resultado sai no telão da festa.</p>' : wait ? '<p class="sub" style="margin:0">Aguardando o admin abrir a votação.</p>' : '<button class="btn" id="go">Começar a votar</button>'}
       </div></div>`);
     const b = el.querySelector('#go'); if (b) b.onclick = who;
@@ -770,6 +791,7 @@ function Voto() {
 
   /* --- quem é você --- */
   function who() {
+    pararTempo();
     V.view = 'who'; V.pid = null; V.picks = {}; V.i = 0;
     BG.set({ pal: 'neon', mode: 'orbit', snow: false, cx: .9, cy: .08, sc: .55, dim: .6 });
     tema('neon', '#48A2DC');
@@ -790,12 +812,13 @@ function Voto() {
 
   /* --- categorias (stories) --- */
   function cat(dir = 1) {
+    pararTempo();
     V.view = 'cat'; V.busy = false;
     const c = CATS[V.i], b = BL[c.b], acc = accFor(c);
     tema(b.pal, acc);
     BG.set({ pal: b.pal, mode: b.modo, snow: !!b.neve, cx: b.modo === 'tree' ? .86 : .92, cy: b.modo === 'tree' ? .2 : .06, sc: b.modo === 'tree' ? .4 : .55, dim: b.modo === 'tree' ? .5 : .7 });
     const cand = PESSOAS.filter(p => p.id !== V.pid);
-    const el = scr(bars(CATS.length, V.i, false) + `<div class="top"><span class="tag">${esc(b.nome)}</span><span class="cnt">${pad(V.i + 1)}/${CATS.length}</span></div>
+    const el = scr(bars(CATS.length, V.i, !!TEMPO).replace('class="bars"', `class="bars" style="--d:${TEMPO}s"`) + `<div class="top"><span class="tag">${esc(b.nome)}</span><span class="cnt">${TEMPO ? `<b data-tm>${TEMPO}s</b> · ` : ''}${pad(V.i + 1)}/${CATS.length}</span></div>
       <h2 class="ch T">${esc(c.t)}</h2><p class="sub">${esc(c.d)}</p>
       <div class="grid" style="--rows:${Math.ceil(cand.length / 3)};--hx:${c.t.length > 18 ? 390 : 330}px">${cand.map(p => `<button class="pc${V.picks[c.id] === p.id ? ' sel' : ''}" data-p="${p.id}" aria-pressed="${V.picks[c.id] === p.id}"><div class="ph">${av(p)}</div><span>${esc(first(p.nome))}</span></button>`).join('')}</div>
       <div class="foot"><button class="btn gh" id="vb">${V.i ? 'Voltar' : 'Trocar pessoa'}</button><button class="btn gh" id="sk">Pular</button></div>`);
@@ -808,12 +831,21 @@ function Voto() {
     });
     el.querySelector('#sk').onclick = () => { if (V.busy) return; delete V.picks[c.id]; prox(); };
     el.querySelector('#vb').onclick = () => { if (V.busy) return; if (V.i) { V.i--; cat(-1); } else who(); };
+    if (TEMPO) {
+      const fim = Date.now() + TEMPO * 1000, tm = el.querySelector('[data-tm]');
+      V.tm = setInterval(() => {
+        const r = Math.ceil((fim - Date.now()) / 1000);
+        if (tm) tm.textContent = Math.max(0, r) + 's';
+        if (r <= 0 && !V.busy) { pararTempo(); V.busy = true; toast('Tempo esgotado.'); prox(); }
+      }, 250);
+    }
   }
   function prox() { if (V.i < CATS.length - 1) { V.i++; cat(); } else recibo(); }
 
   /* --- recibo --- */
   function linhas() { return CATS.map(c => { const p = V.picks[c.id]; return `<div class="ln${p ? '' : ' sk'}"><span>${esc(c.t)}</span><i></i><b>${p ? esc(first(P[p].nome)) : 'pulou'}</b></div>`; }).join(''); }
   function recibo(enviado = false) {
+    pararTempo();
     V.view = 'rec';
     tema('neon', '#14D66B');
     BG.set({ pal: 'neon', mode: 'tree', snow: true, cx: .5, cy: .7, sc: .75, dim: .45 });
@@ -826,7 +858,7 @@ function Voto() {
         <hr><div class="tt"><span>${CATS.length} categorias</span><span>${nv} votos · ${CATS.length - nv} puladas</span></div>
         <p class="ft">Nenhum registro liga seu nome a esses votos. Só a contagem é salva.</p>
         <div class="bc"></div>
-      </div>${enviado ? `<div class="done"><p class="T">Pronto. Agora é esperar o telão.</p><p class="sub">${esc(quando(FESTA))}</p></div>` : ''}</div>
+      </div>${enviado ? `<div class="done"><p class="T">Pronto. Agora é esperar o telão.</p>${FESTA ? `<p class="sub">${esc(quando(FESTA))}</p>` : ''}</div>` : ''}</div>
       <div class="foot">${enviado ? '<button class="btn" id="fim">Fechar</button>' : '<button class="btn gh" id="rv">Revisar</button><button class="btn" id="env">Enviar votos</button>'}</div>`);
     if (enviado) { el.querySelector('#fim').onclick = () => { V.picks = {}; V.pid = null; intro(2); }; return; }
     el.querySelector('#rv').onclick = () => { V.i = 0; cat(-1); };
@@ -874,7 +906,7 @@ async function Palco() {
   try { U = await DB.urna(); }
   catch (e) {
     const perm = String(e.code || '').includes('permission');
-    show(`<div class="sl msg"><h2 class="T">${perm ? 'A urna ainda está lacrada' : 'Não deu pra abrir a urna'}</h2><p>${perm ? `A votação ainda está aberta. Encerre pelo painel admin (?admin) ou espere ${esc(quando(FECHA))}.` : e.code === 'vazia' ? 'O admin ainda não iniciou a votação.' : 'Confere a internet e toque para tentar de novo.'}</p></div>`);
+    show(`<div class="sl msg"><h2 class="T">${perm ? 'A urna ainda está lacrada' : 'Não deu pra abrir a urna'}</h2><p>${perm ? `A votação ainda está aberta. Encerre pelo painel admin (?admin)${CFG.fecha ? ` ou espere ${esc(quando(FECHA))}` : ''}.` : e.code === 'vazia' ? 'O admin ainda não iniciou a votação.' : 'Confere a internet e toque para tentar de novo.'}</p></div>`);
     stw.onclick = () => go('palco');
     return;
   }
@@ -917,7 +949,7 @@ function montar(X) {
   const nv = X.n, part = Math.min(100, Math.round(100 * nv / Math.max(1, N)));
   S.push({
     first: true, pal: 'neon', modo: 'tree', neve: true, steps: 1, lbl: 'Rolê Wrapped 2026', bg: { cx: .8, cy: .6, sc: .82, dim: .85 },
-    html: () => `<div class="sl cov2"><h1 class="big T">Rolê<br>Wrapped<span class="yr">2026</span></h1><p>${esc(CFG.grupo)} · ${esc(quando(FESTA))}</p><span class="tap">Toque para começar</span></div>`
+    html: () => `<div class="sl cov2"><h1 class="big T">Rolê<br>Wrapped<span class="yr">2026</span></h1><p>${esc(CFG.grupo)}${FESTA ? ` · ${esc(quando(FESTA))}` : ''}</p><span class="tap">Toque para começar</span></div>`
   });
   S.push({
     pal: 'neon', modo: 'orbit', neve: true, steps: 2, lbl: 'O ano em números', acc: '#14D66B', bg: { cx: .92, cy: .12, sc: .5, dim: .55 },
@@ -1017,6 +1049,10 @@ function Admin() {
     <label for="pin">PIN do admin</label>
     <input id="pin" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="só letras e números, 4 ou mais">
     <p style="margin-top:8px;font-size:14px">O PIN não fica salvo na página. Ele só existe nas regras do Firestore que você gera abaixo.</p>
+    <h2>Nomes das pessoas</h2>
+    <p>Escreva o nome de cada pessoa ao lado da foto dela e toque em salvar. Dá pra mudar quantas vezes quiser.</p>
+    <ul id="anm">${PESSOAS.map(p => `<li>${av(p)}<input data-nm="${p.id}" value="${esc(p.nome)}" maxlength="40" autocomplete="off" aria-label="Nome da foto ${p.i + 1}"></li>`).join('')}</ul>
+    <button class="btn" id="asn">Salvar nomes</button>
     <h2>Votação</h2>
     <button class="btn" id="afc"></button>
     <h2>Quem já votou</h2>
@@ -1037,7 +1073,7 @@ function Admin() {
   const erro = e => toast(String(e.code || '').includes('permission') ? 'Recusado: PIN errado ou regras não publicadas.' : 'Falhou: ' + (e.message || e), 4500);
   const fechada = () => est.fechada || Date.now() > FECHA.getTime();
   function upd() {
-    $('#ast').textContent = fechada() ? 'Votação encerrada' : 'Votação aberta · fecha em ' + restante(FECHA - Date.now());
+    $('#ast').textContent = fechada() ? 'Votação encerrada' : 'Votação aberta' + (CFG.fecha ? ' · fecha em ' + restoTxt() : '');
     $('#ast').className = 'pill' + (fechada() ? '' : ' ok');
     $('#acn').textContent = `${voters.size} de ${N} votaram`;
     $('#afc').textContent = est.fechada ? 'Reabrir votação' : 'Encerrar votação agora';
@@ -1046,6 +1082,11 @@ function Admin() {
   }
   clean.push(DB.onVoters(s => { voters = s; upd(); }, () => { }));
   clean.push(DB.onEstado(s => { est = s || {}; upd(); }, () => { }));
+  $('#asn').onclick = async () => {
+    const k = pin(); if (!k) return;
+    const m = {}; $$('[data-nm]').forEach(i => { const v = i.value.trim().slice(0, 40); if (v) m[i.dataset.nm] = v; });
+    try { await DB.salvarNomes(k, m); aplicarNomes(m); upd(); toast('Nomes salvos.'); } catch (e) { erro(e); }
+  };
   $('#afc').onclick = async () => { const k = pin(); if (!k) return; try { await DB.fechar(k, !est.fechada); toast(est.fechada ? 'Votação encerrada.' : 'Votação reaberta.'); } catch (e) { erro(e); } };
   let armado = 0;
   $('#az').onclick = async () => {
@@ -1079,6 +1120,7 @@ function demoMenu() {
   if (qs.has('admin') || h === 'admin') modo = 'admin';
   try { DB = CFG.firebaseConfig ? await fireDB(CFG.firebaseConfig) : demoDB(); }
   catch (e) { root.innerHTML = `<div class="vw"><div class="scr"><h2 class="h T">Ops.</h2><p class="sub">Não consegui conectar ao Firebase. Confere a internet e o firebaseConfig.</p></div></div>`; return; }
+  try { aplicarNomes(await DB.nomes()); } catch (e) { }
   if (DB.demo) { document.body.dataset.demo = ''; demoMenu(); }
   go(modo);
 })();
